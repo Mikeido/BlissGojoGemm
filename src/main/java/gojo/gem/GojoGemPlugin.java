@@ -14,6 +14,7 @@ import org.bukkit.Particle;
 import org.bukkit.Sound;
 import org.bukkit.World;
 import org.bukkit.block.Block;
+import org.bukkit.block.data.BlockData;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
@@ -23,14 +24,24 @@ import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Projectile;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.Action;
+import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockExplodeEvent;
+import org.bukkit.event.block.BlockFromToEvent;
+import org.bukkit.event.block.BlockPistonExtendEvent;
+import org.bukkit.event.block.BlockPistonRetractEvent;
+import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.event.entity.EntityChangeBlockEvent;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
+import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
@@ -47,8 +58,11 @@ import org.bukkit.util.Vector;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 
@@ -66,12 +80,19 @@ public final class GojoGemPlugin extends JavaPlugin implements Listener, Command
     private final Map<UUID, Long> hudAlertUntil = new HashMap<>();
     private final Map<UUID, BukkitTask> charging = new HashMap<>();
     private final Map<UUID, Domain> domains = new HashMap<>();
+    private final Set<BlockPos> protectedDomainBlocks = new HashSet<>();
     private BukkitTask actionBarTask;
 
     private static final Component SELECTOR_TITLE = Component.text("Bliss Gem Selector", NamedTextColor.DARK_PURPLE)
             .decoration(TextDecoration.BOLD, true);
     private static final Component TRADER_TITLE = Component.text("Bliss Gem Trader", NamedTextColor.GOLD)
             .decoration(TextDecoration.BOLD, true);
+
+    private record BlockPos(UUID worldId, int x, int y, int z) {
+        static BlockPos of(Block b) {
+            return new BlockPos(b.getWorld().getUID(), b.getX(), b.getY(), b.getZ());
+        }
+    }
 
     private static final class Domain {
         Player caster;
@@ -81,6 +102,9 @@ public final class GojoGemPlugin extends JavaPlugin implements Listener, Command
         long endTime;
         int tickCount;
         BukkitTask task;
+        final Map<BlockPos, BlockData> originalBlocks = new LinkedHashMap<>();
+        final List<List<BlockPos>> buildRings = new ArrayList<>();
+        int nextRingIndex = 0;
     }
 
     // ------------------------------------------------------------------ setup
@@ -112,6 +136,7 @@ public final class GojoGemPlugin extends JavaPlugin implements Listener, Command
         charging.clear();
         for (Domain d : new ArrayList<>(domains.values())) endDomain(d, false);
         domains.clear();
+        protectedDomainBlocks.clear();
     }
 
     // ------------------------------------------------------------------ Live Bliss Action Bar HUD
@@ -482,12 +507,8 @@ public final class GojoGemPlugin extends JavaPlugin implements Listener, Command
             int held = tier(p.getInventory().getItemInMainHand());
             if (held > 0) {
                 e.setCancelled(true);
-                startHollowPurple(p, held);
+                fireHollowPurple(p, held);
                 return;
-            }
-            if (a == Action.LEFT_CLICK_AIR && p.isSneaking()) {
-                int t = bestTierInInventory(p);
-                if (t > 0) startHollowPurple(p, t);
             }
             return;
         }
@@ -520,7 +541,7 @@ public final class GojoGemPlugin extends JavaPlugin implements Listener, Command
         int held = tier(p.getInventory().getItemInMainHand());
         if (held > 0) {
             e.setCancelled(true);
-            startHollowPurple(p, held);
+            fireHollowPurple(p, held);
         }
     }
 
@@ -554,6 +575,88 @@ public final class GojoGemPlugin extends JavaPlugin implements Listener, Command
         if (t != null) t.cancel();
     }
 
+    // ------------------------------------------------------------------ Unbreakable & Sealed Domain Barrier Protection
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onDomainTeleportEscape(PlayerTeleportEvent e) {
+        Location from = e.getFrom();
+        Location to = e.getTo();
+        if (to == null) return;
+
+        for (Domain d : domains.values()) {
+            if (!d.center.getWorld().equals(from.getWorld())) continue;
+            boolean startedInside = from.distance(d.center) <= d.radius;
+            if (!startedInside) continue;
+
+            boolean endsOutside = !to.getWorld().equals(d.center.getWorld())
+                    || to.distance(d.center) > d.radius - 1.2;
+            if (endsOutside) {
+                e.setCancelled(true);
+                flashAlert(e.getPlayer(), Component.text("You cannot escape an active Domain!", NamedTextColor.DARK_RED), 900);
+                return;
+            }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onDomainBlockBreak(BlockBreakEvent e) {
+        if (protectedDomainBlocks.contains(BlockPos.of(e.getBlock()))) {
+            e.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onDomainBlockPlace(BlockPlaceEvent e) {
+        if (protectedDomainBlocks.contains(BlockPos.of(e.getBlock()))) {
+            e.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onDomainEntityExplode(EntityExplodeEvent e) {
+        e.blockList().removeIf(b -> protectedDomainBlocks.contains(BlockPos.of(b)));
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onDomainBlockExplode(BlockExplodeEvent e) {
+        e.blockList().removeIf(b -> protectedDomainBlocks.contains(BlockPos.of(b)));
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onDomainPistonExtend(BlockPistonExtendEvent e) {
+        for (Block b : e.getBlocks()) {
+            if (protectedDomainBlocks.contains(BlockPos.of(b))
+                    || protectedDomainBlocks.contains(BlockPos.of(b.getRelative(e.getDirection())))) {
+                e.setCancelled(true);
+                return;
+            }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onDomainPistonRetract(BlockPistonRetractEvent e) {
+        for (Block b : e.getBlocks()) {
+            if (protectedDomainBlocks.contains(BlockPos.of(b))) {
+                e.setCancelled(true);
+                return;
+            }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onDomainEntityChangeBlock(EntityChangeBlockEvent e) {
+        if (protectedDomainBlocks.contains(BlockPos.of(e.getBlock()))) {
+            e.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onDomainLiquidFlow(BlockFromToEvent e) {
+        if (protectedDomainBlocks.contains(BlockPos.of(e.getToBlock()))) {
+            e.setCancelled(true);
+        }
+    }
+
     // ------------------------------------------------------------------ True Damage Helper
 
     private void applyTrueDamage(LivingEntity target, Player source, double trueHeartsDamage) {
@@ -577,64 +680,10 @@ public final class GojoGemPlugin extends JavaPlugin implements Listener, Command
         }
     }
 
-    // ------------------------------------------------------------------ Hollow Purple (Rich Beam Particles + True Damage)
-
-    private void startHollowPurple(Player p, int tier) {
-        UUID id = p.getUniqueId();
-        if (charging.containsKey(id)) return;
-        if (isLocked(p) || onCooldown(p, hollowCd)) return;
-
-        final int ticks = Math.max(1, (int) num(tier, "hollow-purple.charge-ticks"));
-        p.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, ticks + 5, 0, false, false, false));
-        p.getWorld().playSound(p.getLocation(), Sound.BLOCK_BEACON_ACTIVATE, 1.5f, 1.6f);
-
-        BukkitRunnable r = new BukkitRunnable() {
-            int t = 0;
-
-            @Override
-            public void run() {
-                if (!p.isOnline() || p.isDead()) {
-                    cancel();
-                    charging.remove(id);
-                    return;
-                }
-                t++;
-                renderOrbs(p, (double) t / ticks);
-                if (t >= ticks) {
-                    cancel();
-                    charging.remove(id);
-                    fireHollowPurple(p, tier);
-                }
-            }
-        };
-        charging.put(id, r.runTaskTimer(this, 0L, 1L));
-    }
-
-    private void renderOrbs(Player p, double progress) {
-        Location eye = p.getEyeLocation();
-        Vector dir = eye.getDirection().normalize();
-        Vector right = dir.clone().crossProduct(new Vector(0, 1, 0));
-        if (right.lengthSquared() < 1e-6) right = new Vector(1, 0, 0);
-        right.normalize();
-        Location center = eye.clone().add(dir.clone().multiply(2.2));
-        double spread = (1.0 - progress) * 2.2;
-        World w = p.getWorld();
-
-        Location blue = center.clone().add(right.clone().multiply(spread));
-        Location red = center.clone().subtract(right.clone().multiply(spread));
-        w.spawnParticle(Particle.DUST, blue, 8, 0.12, 0.12, 0.12, 0, new Particle.DustOptions(Color.fromRGB(0, 170, 255), 2.0f));
-        w.spawnParticle(Particle.SOUL_FIRE_FLAME, blue, 2, 0.08, 0.08, 0.08, 0.01);
-        w.spawnParticle(Particle.DUST, red, 8, 0.12, 0.12, 0.12, 0, new Particle.DustOptions(Color.fromRGB(255, 35, 35), 2.0f));
-        w.spawnParticle(Particle.FLAME, red, 2, 0.08, 0.08, 0.08, 0.01);
-
-        if (progress > 0.75) {
-            w.spawnParticle(Particle.DUST, center, 16, 0.25, 0.25, 0.25, 0, new Particle.DustOptions(Color.fromRGB(185, 20, 255), 2.8f));
-            w.spawnParticle(Particle.DRAGON_BREATH, center, 6, 0.2, 0.2, 0.2, 0.02);
-            w.spawnParticle(Particle.ELECTRIC_SPARK, center, 5, 0.25, 0.25, 0.25, 0.05);
-        }
-    }
+    // ------------------------------------------------------------------ Hollow Purple (Instant Flux-Style Particle Beam Only + True Damage)
 
     private void fireHollowPurple(Player p, int tier) {
+        if (isLocked(p) || onCooldown(p, hollowCd)) return;
         setCooldown(hollowCd, p, num(tier, "hollow-purple.cooldown"));
 
         final double length = num(tier, "hollow-purple.length");
@@ -644,7 +693,8 @@ public final class GojoGemPlugin extends JavaPlugin implements Listener, Command
 
         Location eye = p.getEyeLocation();
         final Vector dir = eye.getDirection().normalize();
-        final Location start = eye.clone().add(dir.clone().multiply(1.5));
+        // Start beam 2.8 blocks in front of the player's camera so it never blocks first-person view
+        final Location start = eye.clone().add(dir.clone().multiply(2.8)).add(0, -0.25, 0);
         Vector rt = dir.clone().crossProduct(new Vector(0, 1, 0));
         if (rt.lengthSquared() < 1e-6) rt = new Vector(1, 0, 0);
         final Vector right = rt.normalize();
@@ -654,13 +704,15 @@ public final class GojoGemPlugin extends JavaPlugin implements Listener, Command
         w.playSound(p.getLocation(), Sound.ENTITY_WARDEN_SONIC_BOOM, 2f, 0.85f);
         w.playSound(p.getLocation(), Sound.ENTITY_GENERIC_EXPLODE, 1.4f, 1.3f);
 
+        // Hit detection along the full beam path
+        Location hitOrigin = eye.clone().add(dir.clone().multiply(1.0));
         double reach = length / 2 + half + 2;
-        Location mid = start.clone().add(dir.clone().multiply(length / 2));
+        Location mid = hitOrigin.clone().add(dir.clone().multiply(length / 2));
         for (Entity en : w.getNearbyEntities(mid, reach, reach, reach)) {
             if (!(en instanceof LivingEntity le) || le.equals(p)) continue;
-            Vector rel = le.getBoundingBox().getCenter().subtract(start.toVector());
+            Vector rel = le.getBoundingBox().getCenter().subtract(hitOrigin.toVector());
             double along = rel.dot(dir);
-            if (along < -1 || along > length + 1) continue;
+            if (along < 0 || along > length + 1) continue;
             double perp = rel.clone().subtract(dir.clone().multiply(along)).length();
             if (perp <= half + 0.5) {
                 applyTrueDamage(le, p, trueDamage);
@@ -674,10 +726,11 @@ public final class GojoGemPlugin extends JavaPlugin implements Listener, Command
                 for (int dx = -(int) Math.ceil(half); dx <= (int) Math.ceil(half); dx++) {
                     for (int dy = -(int) Math.ceil(half); dy <= (int) Math.ceil(half); dy++) {
                         if (Math.hypot(dx, dy) > half) continue;
-                        Location l = start.clone().add(dir.clone().multiply(s))
+                        Location l = hitOrigin.clone().add(dir.clone().multiply(s))
                                 .add(right.clone().multiply(dx)).add(up.clone().multiply(dy));
                         Block b = l.getBlock();
-                        if (b.getType() != Material.AIR && b.getType().getHardness() >= 0) {
+                        if (b.getType() != Material.AIR && b.getType().getHardness() >= 0
+                                && !protectedDomainBlocks.contains(BlockPos.of(b))) {
                             b.setType(Material.AIR, false);
                         }
                     }
@@ -685,44 +738,54 @@ public final class GojoGemPlugin extends JavaPlugin implements Listener, Command
             }
         }
 
+        // Pure Hollow Purple laser beam (no floating orbs, no permanent particles)
         new BukkitRunnable() {
             int tick = 0;
-            double drawn = 0;
-            final Particle.DustOptions corePurple = new Particle.DustOptions(Color.fromRGB(220, 120, 255), 3.0f);
-            final Particle.DustOptions outerViolet = new Particle.DustOptions(Color.fromRGB(130, 0, 230), 2.4f);
-            final Particle.DustOptions crimsonAccent = new Particle.DustOptions(Color.fromRGB(255, 40, 120), 1.8f);
+            final Particle.DustOptions coreWhite = new Particle.DustOptions(Color.fromRGB(250, 230, 255), 1.9f);
+            final Particle.DustOptions beamPurple = new Particle.DustOptions(Color.fromRGB(180, 40, 255), 1.7f);
+            final Particle.DustOptions edgeViolet = new Particle.DustOptions(Color.fromRGB(110, 0, 210), 1.4f);
 
             @Override
             public void run() {
                 tick++;
-                double next = Math.min(length, length * tick / 8.0);
-                for (double s = drawn; s <= next; s += 0.35) {
+                double maxLen = Math.min(length, length * tick / 3.0);
+
+                for (double s = 0.0; s <= maxLen; s += 0.25) {
                     Location c = start.clone().add(dir.clone().multiply(s));
 
-                    w.spawnParticle(Particle.DUST, c, 4, 0.18, 0.18, 0.18, 0, corePurple);
-                    w.spawnParticle(Particle.END_ROD, c, 2, 0.12, 0.12, 0.12, 0.02);
-                    w.spawnParticle(Particle.DRAGON_BREATH, c, 3, 0.25, 0.25, 0.25, 0.01);
-                    w.spawnParticle(Particle.ELECTRIC_SPARK, c, 2, half * 0.6, half * 0.6, half * 0.6, 0.08);
+                    // Bright white-lavender center line
+                    w.spawnParticle(Particle.DUST, c, 2, 0.04, 0.04, 0.04, 0, coreWhite);
 
-                    double twist = s * 0.9;
-                    for (int k = 0; k < 14; k++) {
-                        double ang = (Math.PI * 2 * k / 14.0) + twist;
-                        Location outerPt = c.clone()
-                                .add(right.clone().multiply(Math.cos(ang) * half))
-                                .add(up.clone().multiply(Math.sin(ang) * half));
-                        w.spawnParticle(Particle.DUST, outerPt, 1, 0.05, 0.05, 0.05, 0,
-                                (k % 4 == 0) ? crimsonAccent : outerViolet);
+                    // Rotating purple outer beam rails
+                    double spiralAng = (s * 1.1) + (tick * 0.5);
+                    double beamRadius = Math.max(0.45, half * 0.72);
+                    for (int k = 0; k < 4; k++) {
+                        double ang = spiralAng + (Math.PI * 0.5 * k);
+                        Location railPt = c.clone()
+                                .add(right.clone().multiply(Math.cos(ang) * beamRadius))
+                                .add(up.clone().multiply(Math.sin(ang) * beamRadius));
+                        w.spawnParticle(Particle.DUST, railPt, 1, 0.02, 0.02, 0.02, 0,
+                                (k % 2 == 0) ? beamPurple : edgeViolet);
+                    }
+                }
 
-                        if (k % 3 == 0) {
-                            Location innerPt = c.clone()
-                                    .add(right.clone().multiply(Math.cos(ang + 1.0) * (half * 0.45)))
-                                    .add(up.clone().multiply(Math.sin(ang + 1.0) * (half * 0.45)));
-                            w.spawnParticle(Particle.PORTAL, innerPt, 2, 0.05, 0.05, 0.05, 0.1);
+                // Shockwave rings along the beam and at the tip
+                if (tick <= 6) {
+                    for (double ringDist : new double[]{0.5, length * 0.5, maxLen}) {
+                        if (ringDist > maxLen) continue;
+                        Location ringCenter = start.clone().add(dir.clone().multiply(ringDist));
+                        double ringR = (ringDist == maxLen) ? (half * 0.9) : (half * 0.75);
+                        for (int k = 0; k < 22; k++) {
+                            double ang = Math.PI * 2 * k / 22.0;
+                            Location ringPt = ringCenter.clone()
+                                    .add(right.clone().multiply(Math.cos(ang) * ringR))
+                                    .add(up.clone().multiply(Math.sin(ang) * ringR));
+                            w.spawnParticle(Particle.DUST, ringPt, 1, 0.02, 0.02, 0.02, 0, coreWhite);
                         }
                     }
                 }
-                drawn = next;
-                if (tick >= 12) cancel();
+
+                if (tick >= 14) cancel();
             }
         }.runTaskTimer(this, 0L, 1L);
     }
@@ -774,7 +837,7 @@ public final class GojoGemPlugin extends JavaPlugin implements Listener, Command
         setCooldown(blinkCd, p, num(tier, "blink.cooldown"));
     }
 
-    // ------------------------------------------------------------------ Domain Expansion: Unlimited Void
+    // ------------------------------------------------------------------ Domain Expansion: Unlimited Void (Solid Unbreakable Sealed Cosmic Sphere)
 
     private void startDomain(Player p, int tier) {
         UUID id = p.getUniqueId();
@@ -782,7 +845,8 @@ public final class GojoGemPlugin extends JavaPlugin implements Listener, Command
         if (isLocked(p) || onCooldown(p, domainCd)) return;
 
         final double radius = num(tier, "domain.radius");
-        final long duration = (long) (num(tier, "domain.duration") * 1000);
+        final double configuredDuration = num(tier, "domain.duration");
+        final long duration = (long) ((configuredDuration > 0 ? configuredDuration : 10.0) * 1000);
 
         setCooldown(domainCd, p, num(tier, "domain.cooldown"));
 
@@ -800,25 +864,29 @@ public final class GojoGemPlugin extends JavaPlugin implements Listener, Command
 
         Domain d = new Domain();
         d.caster = p;
-        d.center = p.getLocation().clone();
+        d.center = p.getLocation().getBlock().getLocation().add(0.5, 0.0, 0.5);
         d.radius = radius;
         d.startTime = System.currentTimeMillis();
         d.endTime = d.startTime + duration;
         d.tickCount = 0;
+
+        prepareDomainSphere(d);
         domains.put(id, d);
 
         World w = d.center.getWorld();
         w.playSound(d.center, Sound.BLOCK_END_PORTAL_SPAWN, 3f, 0.55f);
         w.playSound(d.center, Sound.ENTITY_WARDEN_HEARTBEAT, 2f, 0.8f);
+        w.playSound(d.center, Sound.BLOCK_RESPAWN_ANCHOR_CHARGE, 2f, 0.6f);
 
         for (Player other : w.getPlayers()) {
-            if (other.getLocation().distance(d.center) <= radius + 12) {
+            if (other.getLocation().distance(d.center) <= radius + 14) {
                 other.showTitle(Title.title(
                         Component.text("Domain Expansion", NamedTextColor.AQUA).decoration(TextDecoration.BOLD, true),
                         Component.text("Unlimited Void", NamedTextColor.WHITE)));
             }
         }
 
+        // Seals shut rapidly (0.2s total) so nobody inside can escape out the top
         d.task = new BukkitRunnable() {
             @Override
             public void run() {
@@ -827,67 +895,140 @@ public final class GojoGemPlugin extends JavaPlugin implements Listener, Command
                     return;
                 }
                 d.tickCount++;
-                tickDomain(d);
+                buildNextSphereSlices(d);
+                if (d.tickCount % 3 == 1) {
+                    tickDomain(d);
+                } else {
+                    enforceDomainBarrier(d);
+                }
             }
-        }.runTaskTimer(this, 0L, 4L);
+        }.runTaskTimer(this, 0L, 1L);
+    }
+
+    private void prepareDomainSphere(Domain d) {
+        World w = d.center.getWorld();
+        int cx = d.center.getBlockX();
+        int cy = d.center.getBlockY();
+        int cz = d.center.getBlockZ();
+        int rInt = (int) Math.ceil(d.radius);
+        double outerR = d.radius;
+        double innerR = Math.max(2.0, d.radius - 1.35);
+
+        int minY = Math.max(w.getMinHeight() + 1, cy - rInt);
+        int maxY = Math.min(w.getMaxHeight() - 2, cy + rInt);
+
+        for (int y = minY; y <= maxY; y++) {
+            List<BlockPos> layer = new ArrayList<>();
+            for (int x = cx - rInt; x <= cx + rInt; x++) {
+                for (int z = cz - rInt; z <= cz + rInt; z++) {
+                    double dist = Math.sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy) + (z - cz) * (z - cz));
+                    if (dist <= outerR && dist >= innerR) {
+                        Block b = w.getBlockAt(x, y, z);
+                        BlockPos pos = BlockPos.of(b);
+                        if (protectedDomainBlocks.contains(pos)) continue;
+                        Material mat = b.getType();
+                        if (mat == Material.BEDROCK || mat == Material.END_PORTAL || mat == Material.END_PORTAL_FRAME) continue;
+                        layer.add(pos);
+                    }
+                }
+            }
+            if (!layer.isEmpty()) {
+                d.buildRings.add(layer);
+            }
+        }
+    }
+
+    private void buildNextSphereSlices(Domain d) {
+        if (d.nextRingIndex >= d.buildRings.size()) return;
+        World w = d.center.getWorld();
+        int slicesPerStep = Math.max(1, (int) Math.ceil(d.buildRings.size() / 4.0));
+
+        for (int s = 0; s < slicesPerStep && d.nextRingIndex < d.buildRings.size(); s++, d.nextRingIndex++) {
+            List<BlockPos> slice = d.buildRings.get(d.nextRingIndex);
+            for (BlockPos pos : slice) {
+                Block b = w.getBlockAt(pos.x(), pos.y(), pos.z());
+                if (!d.originalBlocks.containsKey(pos)) {
+                    d.originalBlocks.put(pos, b.getBlockData().clone());
+                }
+                protectedDomainBlocks.add(pos);
+                b.setType(pickDomainBlock(pos, d), false);
+            }
+        }
+        w.playSound(d.center, Sound.BLOCK_AMETHYST_BLOCK_RESONATE, 1.8f, 0.6f + (d.nextRingIndex * 0.04f));
+    }
+
+    private Material pickDomainBlock(BlockPos pos, Domain d) {
+        int cx = d.center.getBlockX();
+        int cy = d.center.getBlockY();
+        int cz = d.center.getBlockZ();
+        double dist = Math.sqrt((pos.x() - cx) * (pos.x() - cx)
+                + (pos.y() - cy) * (pos.y() - cy)
+                + (pos.z() - cz) * (pos.z() - cz));
+
+        int hash = Math.abs(pos.x() * 73856093 ^ pos.y() * 19349663 ^ pos.z() * 83492791);
+        int mod = hash % 100;
+
+        if (dist > d.radius - 0.68) {
+            if (mod < 22) return Material.CRYING_OBSIDIAN;
+            if (mod < 30) return Material.PURPLE_STAINED_GLASS;
+            return Material.OBSIDIAN;
+        }
+
+        if (mod < 6) return Material.SEA_LANTERN;
+        if (mod < 12) return Material.SHROOMLIGHT;
+        if (mod < 22) return Material.AMETHYST_BLOCK;
+        if (mod < 34) return Material.CRYING_OBSIDIAN;
+        if (mod < 44) return Material.BLUE_ICE;
+        if (mod < 56) return Material.BLACK_GLAZED_TERRACOTTA;
+        return Material.BLACK_CONCRETE;
+    }
+
+    private void enforceDomainBarrier(Domain d) {
+        World w = d.center.getWorld();
+        double maxInside = Math.max(1.5, d.radius - 1.5);
+        for (Entity en : w.getNearbyEntities(d.center, d.radius + 0.5, d.radius + 0.5, d.radius + 0.5)) {
+            if (!(en instanceof LivingEntity le)) continue;
+            double dist = le.getLocation().distance(d.center);
+            if (dist >= maxInside && dist <= d.radius + 0.3) {
+                Vector pull = d.center.toVector().subtract(le.getLocation().toVector());
+                if (pull.lengthSquared() > 1e-6) {
+                    pull.normalize().multiply(0.45);
+                    le.setVelocity(pull);
+                }
+            }
+        }
     }
 
     private void tickDomain(Domain d) {
         World w = d.center.getWorld();
         ThreadLocalRandom rnd = ThreadLocalRandom.current();
 
-        double expansionProgress = Math.min(1.0, d.tickCount / 5.0);
-        double currentRadius = d.radius * expansionProgress;
+        enforceDomainBarrier(d);
 
-        Particle.DustOptions voidBlack = new Particle.DustOptions(Color.fromRGB(10, 10, 20), 2.2f);
-        Particle.DustOptions cosmicCyan = new Particle.DustOptions(Color.fromRGB(80, 220, 255), 1.6f);
-        Particle.DustOptions starWhite = new Particle.DustOptions(Color.fromRGB(255, 255, 255), 1.4f);
-
-        int shellPoints = 95;
-        double rotationOffset = d.tickCount * 0.15;
-        for (int i = 0; i < shellPoints; i++) {
-            double y = 1.0 - (i / (double) (shellPoints - 1)) * 2.0;
-            double rAtY = Math.sqrt(Math.max(0.0, 1.0 - y * y));
-            double theta = i * 2.3999632 + rotationOffset;
-            double x = Math.cos(theta) * rAtY * currentRadius;
-            double z = Math.sin(theta) * rAtY * currentRadius;
-            Location pt = d.center.clone().add(x, y * currentRadius, z);
-            Particle.DustOptions opt = (i % 5 == 0) ? cosmicCyan : (i % 3 == 0 ? starWhite : voidBlack);
-            w.spawnParticle(Particle.DUST, pt, 1, 0, 0, 0, 0, opt);
-        }
-
-        for (int k = 0; k < 36; k++) {
-            double ang = (Math.PI * 2 * k / 36.0) - rotationOffset;
-            Location ringPt = d.center.clone().add(Math.cos(ang) * currentRadius, 0.2, Math.sin(ang) * currentRadius);
-            w.spawnParticle(Particle.END_ROD, ringPt, 1, 0, 0, 0, 0);
-        }
-
-        for (int i = 0; i < 25; i++) {
+        for (int i = 0; i < 22; i++) {
             Vector v = new Vector(rnd.nextGaussian(), rnd.nextGaussian(), rnd.nextGaussian());
             if (v.lengthSquared() < 1e-6) continue;
-            v.normalize().multiply(rnd.nextDouble() * currentRadius * 0.9);
-            w.spawnParticle(i % 2 == 0 ? Particle.END_ROD : Particle.PORTAL, d.center.clone().add(v), 1, 0, 0, 0, 0.02);
+            v.normalize().multiply(rnd.nextDouble() * Math.max(1.0, d.radius - 2.0));
+            Location pt = d.center.clone().add(v);
+            if (pt.getY() >= d.center.getY()) {
+                w.spawnParticle(i % 2 == 0 ? Particle.END_ROD : Particle.PORTAL, pt, 1, 0, 0, 0, 0.01);
+            }
         }
 
-        for (Entity en : w.getNearbyEntities(d.center, currentRadius, currentRadius, currentRadius)) {
+        for (Entity en : w.getNearbyEntities(d.center, d.radius, d.radius, d.radius)) {
             if (!(en instanceof LivingEntity le)) continue;
             double dist = le.getLocation().distance(d.center);
-            if (dist > currentRadius) continue;
+            if (dist > d.radius - 1.2) continue;
 
             if (le.equals(d.caster)) {
                 le.addPotionEffect(new PotionEffect(PotionEffectType.SPEED, 25, 1, false, false, true));
                 le.addPotionEffect(new PotionEffect(PotionEffectType.REGENERATION, 25, 1, false, false, true));
+                le.addPotionEffect(new PotionEffect(PotionEffectType.NIGHT_VISION, 60, 0, false, false, false));
             } else {
-                le.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 25, 3, false, false, true));
+                le.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 25, 4, false, false, true));
                 le.addPotionEffect(new PotionEffect(PotionEffectType.BLINDNESS, 35, 0, false, false, true));
                 le.addPotionEffect(new PotionEffect(PotionEffectType.NAUSEA, 45, 0, false, false, true));
-                le.addPotionEffect(new PotionEffect(PotionEffectType.WEAKNESS, 25, 0, false, false, true));
-
-                if (dist > currentRadius * 0.75) {
-                    Vector pull = d.center.toVector().subtract(le.getLocation().toVector()).normalize().multiply(0.18);
-                    pull.setY(0.05);
-                    le.setVelocity(le.getVelocity().add(pull));
-                }
+                le.addPotionEffect(new PotionEffect(PotionEffectType.WEAKNESS, 25, 1, false, false, true));
 
                 if (le instanceof Player victim) {
                     domainLocked.put(victim.getUniqueId(), System.currentTimeMillis() + 1000);
@@ -900,8 +1041,17 @@ public final class GojoGemPlugin extends JavaPlugin implements Listener, Command
         if (d.task != null) d.task.cancel();
         domains.remove(d.caster.getUniqueId());
         World w = d.center.getWorld();
-        w.playSound(d.center, Sound.BLOCK_GLASS_BREAK, 2f, 0.7f);
-        w.spawnParticle(Particle.END_ROD, d.center.clone().add(0, 1, 0), 40, d.radius * 0.4, 1.5, d.radius * 0.4, 0.1);
+
+        for (Map.Entry<BlockPos, BlockData> entry : d.originalBlocks.entrySet()) {
+            BlockPos pos = entry.getKey();
+            protectedDomainBlocks.remove(pos);
+            w.getBlockAt(pos.x(), pos.y(), pos.z()).setBlockData(entry.getValue(), false);
+        }
+        d.originalBlocks.clear();
+        d.buildRings.clear();
+
+        w.playSound(d.center, Sound.BLOCK_GLASS_BREAK, 2.5f, 0.65f);
+        w.spawnParticle(Particle.END_ROD, d.center.clone().add(0, 1, 0), 45, d.radius * 0.4, 1.5, d.radius * 0.4, 0.1);
 
         if (message && d.caster.isOnline()) {
             flashAlert(d.caster, Component.text("Unlimited Void has shattered.", NamedTextColor.GRAY), 1200);
