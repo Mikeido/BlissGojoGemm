@@ -1,0 +1,20 @@
+name: GojoGem
+version: '1.3'
+main: gojo.gem.GojoGemPlugin
+api-version: '1.21'
+description: Gojo Limitless gem with Bliss-style live Action Bar HUD, Upgrader, Trader, and Selector
+commands:
+  gojogem:
+    description: Manage Gojo gems, Upgrader, Trader, and Selector
+    usage: /gojogem <give [1|2] [player] | upgrader [player] | trader [player] | selector [player] | cooldown [player] | reload>
+    permission: gojogem.admin
+  gemselector:
+    description: Open the Bliss Gem Selector menu
+    usage: /gemselector
+  cooldown:
+    description: Reset all Gojo Gem ability cooldowns
+    usage: /cooldown [player]
+    permission: gojogem.admin
+permissions:
+  gojogem.admin:
+    default: op

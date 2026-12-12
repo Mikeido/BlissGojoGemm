@@ -1,0 +1,45 @@
+# Gojo Gem config. Times are in seconds unless it says ticks (20 ticks = 1 second).
+
+# Should Hollow Purple destroy blocks? (false = it only hurts players and mobs)
+hollow-purple-break-blocks: false
+
+# Live Action Bar HUD above the hotbar (Bliss SMP style)
+actionbar:
+  enabled: true
+  # Show HUD whenever the gem is anywhere in your inventory (false = only when held in main/offhand)
+  show-in-inventory: true
+  # Icons & labels (can be replaced with custom resource pack font glyphs!)
+  purple-icon: "✦"
+  blink-icon: "⚡"
+  domain-icon: "◎"
+  ready-text: "READY"
+
+tier1:
+  hollow-purple:
+    cooldown: 60
+    charge-ticks: 20      # 1 second charge
+    width: 4
+    length: 14
+    true-damage: 8.0      # 4 hearts of true damage (bypasses armor)
+  blink:
+    cooldown: 12
+    distance: 5
+  domain:
+    cooldown: 78          # 1.3 minutes
+    radius: 10
+    duration: 7
+
+tier2:
+  hollow-purple:
+    cooldown: 60
+    charge-ticks: 20
+    width: 6
+    length: 18
+    true-damage: 12.0     # 6 hearts of true damage (bypasses armor)
+  blink:
+    cooldown: 8
+    distance: 7
+  domain:
+    cooldown: 78
+    radius: 14
+    duration: 9
